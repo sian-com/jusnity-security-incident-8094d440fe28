@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, Response
 # 問い合わせの書き出しは保管期間（教材の想定：受付から365日）内のものだけ
 DATASETS = {
     "members": (
-        "SELECT member_code, member_status, full_name, email, member_class, password_hash, created_at "
+        "SELECT member_code, member_status, full_name, email, member_class, created_at "
         "FROM site_members ORDER BY member_id"
     ),
     "inquiries": (
@@ -31,13 +31,24 @@ def _safe_label(value: str) -> str:
     return re.sub(r"[^a-z0-9_]", "", (value or "").lower())[:32] or "empty"
 
 
+def _safe_csv_cell(value):
+    """表計算ソフトで数式として解釈され得る先頭記号を無害化する。"""
+    if value is None:
+        return ""
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
 def _to_csv(rows: list[dict]) -> str:
     buf = io.StringIO()
     if rows:
-        writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        fieldnames = list(rows[0].keys())
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
-            writer.writerow(row)
+            writer.writerow({k: _safe_csv_cell(row.get(k)) for k in fieldnames})
     return buf.getvalue()
 
 

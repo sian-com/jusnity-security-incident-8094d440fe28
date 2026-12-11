@@ -15,6 +15,7 @@ from vendor.demo_sitekit.export import register_export_routes
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE = "jusnity-member-site-lab"
 VARIANT = "hardened-solution"
+NO_STORE = {"Cache-Control": "no-store"}
 log = logging.getLogger("lab.audit")
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -75,13 +76,13 @@ def index():
 def me(authorization: str | None = Header(default=None)):
     session = resolve_session(authorization)
     if session is None or session["member_code"] is None:
-        return JSONResponse({"detail": "authentication_required"}, status_code=401)
+        return JSONResponse({"detail": "authentication_required"}, status_code=401, headers=NO_STORE)
     with connect() as conn:
         row = conn.execute(
             "SELECT member_code, member_status, full_name, email, member_class FROM site_members WHERE member_code = %s",
             (session["member_code"],),
         ).fetchone()
-    return {"member": row}
+    return JSONResponse({"member": row}, headers=NO_STORE)
 
 
 @app.post("/api/inquiries", status_code=201)

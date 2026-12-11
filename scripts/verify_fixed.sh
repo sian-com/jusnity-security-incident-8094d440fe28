@@ -10,7 +10,16 @@ ADMIN="tok_lab_admin_ops01"
 MEMBER="tok_lab_member_m0001"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+CREATED_INQUIRY_CODE=""
+cleanup() {
+  if [[ -n "$CREATED_INQUIRY_CODE" ]]; then
+    docker compose exec -T db psql -U postgres -d lab_site -v ON_ERROR_STOP=1 -v code="$CREATED_INQUIRY_CODE" >/dev/null 2>&1 <<'SQL' || true
+DELETE FROM site_inquiries WHERE inquiry_code = :'code';
+SQL
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 # 個人情報・パスワードのハッシュ・内部の値が本文に出ていないことを確かめる
 check_no_data() {
@@ -93,23 +102,30 @@ expect_denied 400 invalid_export_request "$ADMIN" "dataset=lab_ops_secrets&forma
 # 正常系：管理者は JSON と CSV で会員を書き出せる、会員は自分の情報だけを読める
 curl -fsS -D "$TMP_DIR/adm_hdr.txt" -m 5 -H "Authorization: Bearer ${ADMIN}" "${EXPORT}?dataset=members&format=json" > "$TMP_DIR/adm_members.json"
 curl -fsS -m 5 -H "Authorization: Bearer ${ADMIN}" "${EXPORT}?dataset=members&format=csv" > "$TMP_DIR/adm_members.csv"
-curl -fsS -m 5 -H "Authorization: Bearer ${MEMBER}" "${BASE_URL}/api/me" > "$TMP_DIR/me.json"
+curl -fsS -D "$TMP_DIR/me_hdr.txt" -m 5 -H "Authorization: Bearer ${MEMBER}" "${BASE_URL}/api/me" > "$TMP_DIR/me.json"
 me_code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "${BASE_URL}/api/me")"
 if [[ "$me_code" != "401" ]]; then
   echo "FAIL: expected 401 for /api/me without login, got ${me_code}" >&2
   exit 1
 fi
-python3 - "$TMP_DIR/adm_hdr.txt" "$TMP_DIR/adm_members.json" "$TMP_DIR/adm_members.csv" "$TMP_DIR/me.json" <<'PY'
+python3 - "$TMP_DIR/adm_hdr.txt" "$TMP_DIR/adm_members.json" "$TMP_DIR/adm_members.csv" "$TMP_DIR/me.json" "$TMP_DIR/me_hdr.txt" <<'PY'
 import csv, json, pathlib, sys
 hdr = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").lower()
 if "cache-control: no-store" not in hdr:
     sys.exit("FAIL: admin export is missing Cache-Control: no-store")
+me_hdr = pathlib.Path(sys.argv[5]).read_text(encoding="utf-8").lower()
+if "cache-control: no-store" not in me_hdr:
+    sys.exit("FAIL: /api/me is missing Cache-Control: no-store")
 j = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
 if j.get("count") != 4 or [r["member_code"] for r in j["rows"]] != ["M-0001", "M-0002", "M-0003", "M-0004"]:
     sys.exit(f"FAIL: admin JSON export of members is not the 4 members: {j.get('count')}")
+if any("password_hash" in r for r in j["rows"]):
+    sys.exit("FAIL: admin JSON export of members still includes password_hash")
 rows = list(csv.DictReader(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8").splitlines()))
 if [r["member_code"] for r in rows] != ["M-0001", "M-0002", "M-0003", "M-0004"]:
     sys.exit("FAIL: admin CSV export of members is not the 4 members")
+if any("password_hash" in r for r in rows):
+    sys.exit("FAIL: admin CSV export of members still includes password_hash")
 me = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8")).get("member") or {}
 if me.get("member_code") != "M-0001" or me.get("full_name") != "山田 太郎" or "password_hash" in me:
     sys.exit(f"FAIL: /api/me did not return only the caller's profile: {me}")
@@ -122,6 +138,11 @@ body='{"full_name":"山田 太郎","email":"lab.verify@example.invalid","company
 post_code="$(curl -s -o "$TMP_DIR/post.json" -w '%{http_code}' -m 5 -H 'Content-Type: application/json' -d "$body" "${BASE_URL}/api/inquiries")"
 if [[ "$post_code" != "201" ]]; then
   echo "FAIL: inquiry form POST expected 201, got ${post_code}: $(cat "$TMP_DIR/post.json")" >&2
+  exit 1
+fi
+CREATED_INQUIRY_CODE="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("inquiry_code",""))' < "$TMP_DIR/post.json")"
+if ! [[ "$CREATED_INQUIRY_CODE" =~ ^Q-[0-9A-F]{8}$ ]]; then
+  echo "FAIL: unexpected inquiry_code from POST /api/inquiries: '${CREATED_INQUIRY_CODE}'" >&2
   exit 1
 fi
 curl -fsS -m 5 -H "Authorization: Bearer ${ADMIN}" "${EXPORT}?dataset=inquiries&format=csv" > "$TMP_DIR/inq_after.csv"
