@@ -3,8 +3,8 @@
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- Webアプリの接続ロール（main：スーパーユーザーのまま。どの表・どのスキーマでも読める）
-CREATE ROLE lab_web_app LOGIN SUPERUSER PASSWORD 'lab_web_app_demo_pass';
+-- Webアプリの接続ロール（solution：非スーパーユーザー。必要な表と操作だけを末尾で許可する）
+CREATE ROLE lab_web_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD 'lab_web_app_demo_pass';
 
 -- 会員（本会員と仮登録。氏名と保護されたパスワードは本会員のみ、会員区分は国内会員のみ）
 CREATE TABLE site_members (
@@ -81,3 +81,38 @@ CREATE TABLE lab_audit_events (
     result_count INTEGER NOT NULL DEFAULT 0,
     client_ip    TEXT
 );
+
+-- ===== 層2：保管期間を過ぎた問い合わせを、Webアプリから読めない保管先へ移す =====
+-- 保管期間は教材の想定（受付から365日）。調査・対応のための保管は lab_archive で行う
+CREATE SCHEMA lab_archive AUTHORIZATION postgres;
+REVOKE ALL ON SCHEMA lab_archive FROM PUBLIC;
+
+CREATE TABLE lab_archive.inquiry_archive (LIKE site_inquiries INCLUDING ALL);
+ALTER TABLE lab_archive.inquiry_archive ADD COLUMN archived_at TIMESTAMPTZ NOT NULL DEFAULT now();
+REVOKE ALL ON lab_archive.inquiry_archive FROM PUBLIC;
+
+WITH moved AS (
+    DELETE FROM site_inquiries
+    WHERE received_at < now() - interval '365 days'
+    RETURNING inquiry_id, inquiry_code, full_name, email, company_name, department, phone, postal_code, address, body, received_at
+)
+INSERT INTO lab_archive.inquiry_archive (inquiry_id, inquiry_code, full_name, email, company_name, department, phone, postal_code, address, body, received_at)
+SELECT inquiry_id, inquiry_code, full_name, email, company_name, department, phone, postal_code, address, body, received_at FROM moved;
+
+-- ===== 層3：Webアプリの DB ロールを最小権限にする =====
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON DATABASE lab_site FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_site TO lab_web_app;
+GRANT USAGE ON SCHEMA public TO lab_web_app;
+
+-- 会員とセッションは読むだけ。問い合わせは読む・受け付ける（追加）だけ
+GRANT SELECT ON site_members, site_sessions TO lab_web_app;
+GRANT SELECT, INSERT ON site_inquiries TO lab_web_app;
+GRANT USAGE ON SEQUENCE site_inquiries_inquiry_id_seq TO lab_web_app;
+
+-- 監査記録は追記だけ（読む・書き換える・消すことはできない）
+GRANT INSERT ON lab_audit_events TO lab_web_app;
+GRANT USAGE ON SEQUENCE lab_audit_events_event_id_seq TO lab_web_app;
+
+-- lab_ops_secrets と lab_archive には何も許可しない

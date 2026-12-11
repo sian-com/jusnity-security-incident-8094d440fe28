@@ -1,9 +1,10 @@
-"""教材用の会員・お問い合わせサイト（架空）。脆弱な構成（main）。"""
+"""教材用の会員・お問い合わせサイト（架空）。多層修正済みの構成（solution）。"""
+import logging
 import os
 import uuid
 
 import psycopg
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -13,7 +14,8 @@ from vendor.demo_sitekit.export import register_export_routes
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE = "jusnity-member-site-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
+log = logging.getLogger("lab.audit")
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -94,4 +96,20 @@ def create_inquiry(inq: InquiryIn):
     return {"inquiry_code": code, "status": "received"}
 
 
-register_export_routes(app, connect, resolve_session)
+def audit(request: Request, actor: str, action: str, target: str, decision: str, result_count: int) -> bool:
+    """監査記録を1行追記する。氏名・メールアドレス・トークンなどの値は受け取らない。"""
+    client_ip = (request.headers.get("x-real-ip") or (request.client.host if request.client else "") or "")[:64]
+    try:
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO lab_audit_events (actor, action, target, decision, result_count, client_ip) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (actor, action, target, decision, result_count, client_ip),
+            )
+        return True
+    except psycopg.Error as exc:
+        log.error("audit insert failed: sqlstate=%s", exc.sqlstate)
+        return False
+
+
+register_export_routes(app, connect, resolve_session, audit)
